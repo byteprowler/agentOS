@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+  <title>AgentOS | AI Workspace</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+
+<body>
+
+  <div class="app">
+
+    <header>
+      <div class="logo">Agent<span>OS</span></div>
+      <div class="status" id="status">Initializing...</div>
+    </header>
+
+    <main class="chat" id="chat">
+
+      <div class="messages" id="messages">
+
+        <div class="welcome" id="welcome">
+          <h1>Your AI Workspace</h1>
+          <p>Ask questions, explore ideas, and build with AgentOS.</p>
+        </div>
+
+      </div>
+
+    </main>
+
+    <div class="input-area">
+
+      <form id="chat-form">
+
+        <input
+          type="text"
+          id="message-input"
+          placeholder="Message AgentOS..."
+          autocomplete="off"
+          maxlength="4000"
+          required
+        />
+
+        <button type="submit" id="send-button">
+          Send
+        </button>
+
+      </form>
+
+    </div>
+
+  </div>
+
+  <script>
+    const API_URL = "/agents/assistant/qwen-test";
+
+    const form = document.getElementById("chat-form");
+    const input = document.getElementById("message-input");
+    const messages = document.getElementById("messages");
+    const chat = document.getElementById("chat");
+    const status = document.getElementById("status");
+    const button = document.getElementById("send-button");
+    const welcome = document.getElementById("welcome");
+
+    function addMessage(role, content) {
+      if (!content || !content.trim()) return;
+
+      welcome.style.display = "none";
+
+      const element = document.createElement("div");
+
+      element.className = `message ${
+        role === "user" ? "user" : "assistant"
+      }`;
+
+      // textContent prevents messages from executing HTML.
+      element.textContent = content;
+
+      messages.appendChild(element);
+
+      chat.scrollTop = chat.scrollHeight;
+
+      return element;
+    }
+
+    function extractContent(message) {
+      const content = message.model?.[0]?.content;
+
+      if (typeof content === "string") {
+        return content;
+      }
+
+      if (Array.isArray(content)) {
+        return content
+          .filter(part => part.type === "text")
+          .map(part => part.text || "")
+          .join("\n");
+      }
+
+      return "";
+    }
+
+    async function loadHistory() {
+      try {
+        status.textContent = "Connecting...";
+
+        const response = await fetch(API_URL);
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        const history = await response.json();
+
+        for (const message of history) {
+          const role = message.model?.[0]?.role;
+
+          if (role !== "user" && role !== "assistant") {
+            continue;
+          }
+
+          const content = extractContent(message);
+
+          addMessage(role, content);
+        }
+
+        status.textContent = "Online";
+
+      } catch (error) {
+        status.textContent = "Connection error";
+        console.error("History error:", error);
+      }
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+
+      const text = input.value.trim();
+
+      if (!text || button.disabled) return;
+
+      addMessage("user", text);
+
+      input.value = "";
+      button.disabled = true;
+      status.textContent = "AgentOS is thinking...";
+
+      try {
+        const response = await fetch(API_URL, {
+          method: "POST",
+          headers: {
+            "Content-Type": "text/plain"
+          },
+          body: text
+        });
+
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+
+        const result = await response.json();
+
+        if (result.status !== "done") {
+          throw new Error(
+            result.reason || "Agent failed to respond"
+          );
+        }
+
+        addMessage(
+          "assistant",
+          result.text || "No response generated."
+        );
+
+        status.textContent = "Online";
+
+      } catch (error) {
+        addMessage(
+          "assistant",
+          "Something went wrong: " + error.message
+        );
+
+        status.textContent = "Error";
+
+      } finally {
+        button.disabled = false;
+        input.focus();
+      }
+    });
+
+    loadHistory();
+  </script>
+
+</body>
+</html>
