@@ -1,0 +1,31 @@
+{
+  "name": "agentos-security-test",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-22",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "Assistant",
+        "class_name": "Assistant"
+      },
+      {
+        "name": "CONVERSATION_REGISTRY",
+        "class_name": "ConversationRegistry"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "test-v1",
+      "new_sqlite_classes": [
+        "Assistant",
+        "ConversationRegistry"
+      ]
+    }
+  ]
+}

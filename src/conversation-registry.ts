@@ -1,6 +1,13 @@
-import { DurableObject } from "cloudflare:workers";
+﻿import { DurableObject } from "cloudflare:workers";
 
-export type TitleSource = "default" | "generated" | "manual";
+// ==========================================
+// CONVERSATION TYPES
+// ==========================================
+
+export type TitleSource =
+	| "default"
+	| "generated"
+	| "manual";
 
 export interface ConversationRecord {
 	id: string;
@@ -22,12 +29,62 @@ interface StoredConversation {
 	updated_at: number;
 }
 
+// ==========================================
+// RATE LIMIT CONFIGURATION
+// ==========================================
+
+const RATE_LIMITS = {
+	chat: 10,
+	create: 5,
+	rename: 20,
+	archive: 20,
+	history: 60,
+	registry: 60,
+	title: 10,
+} as const;
+
+export type RateLimitAction =
+	keyof typeof RATE_LIMITS;
+
+export interface RateLimitResult {
+    scope: "minute" | "daily";
+	allowed: boolean;
+	limit: number;
+	remaining: number;
+	retryAfter: number;
+	resetAt: number;
+}
+
+interface StoredRateLimit {
+	request_count: number;
+	window_start: number;
+}
+
+const DAILY_LIMITS: Partial<Record<RateLimitAction, number>> = {
+    chat: 100,
+    title: 30,
+    create: 50,
+};
+
+const DAILY_WINDOW_MS = 86_400_000;
+
+const RATE_LIMIT_WINDOW_MS = 60_000;
+
 const DEFAULT_TITLE = "New conversation";
+
 const MAX_TITLE_LENGTH = 120;
+
+// ==========================================
+// CONVERSATION REGISTRY
+// ==========================================
 
 export class ConversationRegistry extends DurableObject<Env> {
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
+
+		// ======================================
+		// BASE CONVERSATION TABLE
+		// ======================================
 
 		this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS conversations (
@@ -45,7 +102,13 @@ export class ConversationRegistry extends DurableObject<Env> {
       )
     `);
 
+		// ======================================
+		// DATABASE MIGRATIONS
+		// ======================================
+
 		this.ctx.storage.transactionSync(() => {
+			// Migration 1: Title sources.
+
 			const migration1 = this.ctx.storage.sql.exec(`
         SELECT version
         FROM registry_migrations
@@ -72,6 +135,8 @@ export class ConversationRegistry extends DurableObject<Env> {
         `);
 			}
 
+			// Migration 2: Conversation archiving.
+
 			const migration2 = this.ctx.storage.sql.exec(`
         SELECT version
         FROM registry_migrations
@@ -89,7 +154,36 @@ export class ConversationRegistry extends DurableObject<Env> {
           VALUES (2)
         `);
 			}
+
+			// Migration 3: Persistent rate limiting.
+
+			const migration3 = this.ctx.storage.sql.exec(`
+        SELECT version
+        FROM registry_migrations
+        WHERE version = 3
+      `).toArray();
+
+			if (migration3.length === 0) {
+				this.ctx.storage.sql.exec(`
+          CREATE TABLE IF NOT EXISTS rate_limits (
+            owner_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            window_start INTEGER NOT NULL,
+            request_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (owner_id, action)
+          )
+        `);
+
+				this.ctx.storage.sql.exec(`
+          INSERT INTO registry_migrations (version)
+          VALUES (3)
+        `);
+			}
 		});
+
+		// ======================================
+		// DATABASE INDEXES
+		// ======================================
 
 		this.ctx.storage.sql.exec(`
       CREATE INDEX IF NOT EXISTS idx_conversations_owner
@@ -102,7 +196,13 @@ export class ConversationRegistry extends DurableObject<Env> {
     `);
 	}
 
-	private toRecord(row: StoredConversation): ConversationRecord {
+	// ========================================
+	// RECORD CONVERSION
+	// ========================================
+
+	private toRecord(
+		row: StoredConversation
+	): ConversationRecord {
 		return {
 			id: row.id,
 			ownerId: row.owner_id,
@@ -113,6 +213,10 @@ export class ConversationRegistry extends DurableObject<Env> {
 			updatedAt: row.updated_at,
 		};
 	}
+
+	// ========================================
+	// VALIDATION
+	// ========================================
 
 	private validateOwner(ownerId: string): void {
 		if (
@@ -140,13 +244,189 @@ export class ConversationRegistry extends DurableObject<Env> {
 		return normalized;
 	}
 
+	// ========================================
+	// PERSISTENT RATE LIMITING
+	// ========================================
+
+	    async consumeRateLimit(
+        ownerId: string,
+        action: RateLimitAction
+    ): Promise<RateLimitResult> {
+        this.validateOwner(ownerId);
+
+        if (
+            !Object.prototype.hasOwnProperty.call(
+                RATE_LIMITS,
+                action
+            )
+        ) {
+            throw new Error("Invalid rate limit action");
+        }
+
+        return this.ctx.storage.transactionSync(() => {
+            const now = Date.now();
+
+            const minuteStart =
+                Math.floor(now / RATE_LIMIT_WINDOW_MS) *
+                RATE_LIMIT_WINDOW_MS;
+
+            const dailyStart =
+                Math.floor(now / DAILY_WINDOW_MS) *
+                DAILY_WINDOW_MS;
+
+            const minuteLimit = RATE_LIMITS[action];
+            const dailyLimit = DAILY_LIMITS[action];
+
+            const minuteReset =
+                minuteStart + RATE_LIMIT_WINDOW_MS;
+
+            const dailyReset =
+                dailyStart + DAILY_WINDOW_MS;
+
+            const dailyAction = `daily:${action}`;
+
+            const getCount = (
+                key: string,
+                windowStart: number
+            ): number => {
+                const rows = this.ctx.storage.sql
+                    .exec(
+                        `SELECT request_count, window_start
+                         FROM rate_limits
+                         WHERE owner_id = ?
+                           AND action = ?
+                         LIMIT 1`,
+                        ownerId,
+                        key
+                    )
+                    .toArray() as unknown as StoredRateLimit[];
+
+                const existing = rows[0];
+
+                if (
+                    !existing ||
+                    existing.window_start !== windowStart
+                ) {
+                    return 0;
+                }
+
+                return existing.request_count;
+            };
+
+            const writeCount = (
+                key: string,
+                windowStart: number,
+                count: number
+            ): void => {
+                this.ctx.storage.sql.exec(
+                    `INSERT INTO rate_limits (
+                        owner_id,
+                        action,
+                        window_start,
+                        request_count
+                    )
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(owner_id, action)
+                    DO UPDATE SET
+                        window_start = excluded.window_start,
+                        request_count = excluded.request_count`,
+                    ownerId,
+                    key,
+                    windowStart,
+                    count
+                );
+            };
+
+            const denied = (
+                scope: "minute" | "daily",
+                limit: number,
+                resetAt: number
+            ): RateLimitResult => ({
+                allowed: false,
+                scope,
+                limit,
+                remaining: 0,
+                retryAfter: Math.max(
+                    1,
+                    Math.ceil((resetAt - now) / 1000)
+                ),
+                resetAt,
+            });
+
+            // Check the daily budget before consuming
+            // any allowance from either counter.
+
+            let dailyCount = 0;
+
+            if (dailyLimit !== undefined) {
+                dailyCount = getCount(
+                    dailyAction,
+                    dailyStart
+                );
+
+                if (dailyCount >= dailyLimit) {
+                    return denied(
+                        "daily",
+                        dailyLimit,
+                        dailyReset
+                    );
+                }
+            }
+
+            const minuteCount = getCount(
+                action,
+                minuteStart
+            );
+
+            if (minuteCount >= minuteLimit) {
+                return denied(
+                    "minute",
+                    minuteLimit,
+                    minuteReset
+                );
+            }
+
+            // Both checks passed. Update both counters
+            // within the same storage transaction.
+
+            writeCount(
+                action,
+                minuteStart,
+                minuteCount + 1
+            );
+
+            if (dailyLimit !== undefined) {
+                writeCount(
+                    dailyAction,
+                    dailyStart,
+                    dailyCount + 1
+                );
+            }
+
+            return {
+                allowed: true,
+                scope: "minute",
+                limit: minuteLimit,
+                remaining:
+                    minuteLimit - minuteCount - 1,
+                retryAfter: 0,
+                resetAt: minuteReset,
+            };
+        });
+    }
+// ========================================
+	// CREATE CONVERSATION
+	// ========================================
+
 	async createConversation(
 		ownerId: string,
 		title = DEFAULT_TITLE
 	): Promise<ConversationRecord> {
 		this.validateOwner(ownerId);
 
-		const normalizedTitle = this.validateTitle(title);
+		const normalizedTitle =
+			this.validateTitle(title);
+
 		const now = Date.now();
 
 		const conversation: ConversationRecord = {
@@ -185,6 +465,10 @@ export class ConversationRegistry extends DurableObject<Env> {
 		return conversation;
 	}
 
+	// ========================================
+	// LIST CONVERSATIONS
+	// ========================================
+
 	async listConversations(
 		ownerId: string
 	): Promise<ConversationRecord[]> {
@@ -219,6 +503,10 @@ export class ConversationRegistry extends DurableObject<Env> {
 		);
 	}
 
+	// ========================================
+	// GET CONVERSATION
+	// ========================================
+
 	async getConversation(
 		ownerId: string,
 		conversationId: string
@@ -242,6 +530,10 @@ export class ConversationRegistry extends DurableObject<Env> {
 			: null;
 	}
 
+	// ========================================
+	// MANUAL RENAMING
+	// ========================================
+
 	async renameConversation(
 		ownerId: string,
 		conversationId: string,
@@ -249,7 +541,8 @@ export class ConversationRegistry extends DurableObject<Env> {
 	): Promise<boolean> {
 		this.validateOwner(ownerId);
 
-		const normalizedTitle = this.validateTitle(title);
+		const normalizedTitle =
+			this.validateTitle(title);
 
 		const result = this.ctx.storage.sql.exec(
 			`UPDATE conversations
@@ -268,6 +561,10 @@ export class ConversationRegistry extends DurableObject<Env> {
 		return result.rowsWritten > 0;
 	}
 
+	// ========================================
+	// AUTOMATIC TITLE GENERATION
+	// ========================================
+
 	async setGeneratedTitle(
 		ownerId: string,
 		conversationId: string,
@@ -275,7 +572,8 @@ export class ConversationRegistry extends DurableObject<Env> {
 	): Promise<boolean> {
 		this.validateOwner(ownerId);
 
-		const normalizedTitle = this.validateTitle(title);
+		const normalizedTitle =
+			this.validateTitle(title);
 
 		const result = this.ctx.storage.sql.exec(
 			`UPDATE conversations
@@ -294,6 +592,10 @@ export class ConversationRegistry extends DurableObject<Env> {
 
 		return result.rowsWritten > 0;
 	}
+
+	// ========================================
+	// ARCHIVE AND RESTORE
+	// ========================================
 
 	async setArchived(
 		ownerId: string,
@@ -354,3 +656,4 @@ export class ConversationRegistry extends DurableObject<Env> {
 		});
 	}
 }
+
